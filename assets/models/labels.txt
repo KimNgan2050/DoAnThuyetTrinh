@@ -1,0 +1,10 @@
+apple
+banana
+orange
+pizza
+sandwich
+cake
+hot dog
+broccoli
+carrot
+donut

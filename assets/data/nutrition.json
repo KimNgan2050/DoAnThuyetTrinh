@@ -1,0 +1,90 @@
+{
+  "apple": {
+    "name_vi": "Táo",
+    "calories": 52,
+    "protein": 0.3,
+    "carbs": 13.8,
+    "fat": 0.2,
+    "unit": "100g"
+  },
+  "banana": {
+    "name_vi": "Chuối",
+    "calories": 89,
+    "protein": 1.1,
+    "carbs": 22.8,
+    "fat": 0.3,
+    "unit": "100g"
+  },
+  "orange": {
+    "name_vi": "Cam",
+    "calories": 47,
+    "protein": 0.9,
+    "carbs": 11.8,
+    "fat": 0.1,
+    "unit": "100g"
+  },
+  "pizza": {
+    "name_vi": "Pizza",
+    "calories": 266,
+    "protein": 11.0,
+    "carbs": 33.0,
+    "fat": 10.0,
+    "unit": "100g"
+  },
+  "sandwich": {
+    "name_vi": "Bánh mì kẹp (Sandwich)",
+    "calories": 250,
+    "protein": 12.0,
+    "carbs": 30.0,
+    "fat": 9.0,
+    "unit": "100g"
+  },
+  "cake": {
+    "name_vi": "Bánh ngọt",
+    "calories": 347,
+    "protein": 5.0,
+    "carbs": 53.0,
+    "fat": 13.0,
+    "unit": "100g"
+  },
+  "burger": {
+    "name_vi": "Burger",
+    "calories": 295,
+    "protein": 17.0,
+    "carbs": 24.0,
+    "fat": 14.0,
+    "unit": "100g"
+  },
+  "broccoli": {
+    "name_vi": "Bông cải xanh",
+    "calories": 34,
+    "protein": 2.8,
+    "carbs": 6.6,
+    "fat": 0.4,
+    "unit": "100g"
+  },
+  "carrot": {
+    "name_vi": "Cà rốt",
+    "calories": 41,
+    "protein": 0.9,
+    "carbs": 9.6,
+    "fat": 0.2,
+    "unit": "100g"
+  },
+  "donut": {
+    "name_vi": "Bánh Donut",
+    "calories": 452,
+    "protein": 4.9,
+    "carbs": 51.0,
+    "fat": 25.0,
+    "unit": "100g"
+  },
+  "hot dog": {
+    "name_vi": "Xúc xích kẹp (Hot dog)",
+    "calories": 290,
+    "protein": 10.4,
+    "carbs": 24.0,
+    "fat": 17.0,
+    "unit": "100g"
+  }
+}
