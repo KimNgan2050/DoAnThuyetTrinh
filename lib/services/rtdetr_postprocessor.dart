@@ -246,7 +246,7 @@ class RtdetrPostprocessor {
     );
   }
 
-  /// Giải mã đầu ra 1 tensor `[1, N, 4 + numClasses]`.
+  /// Giải mã đầu ra 1 tensor `[1, N, 6]` hoặc `[1, N, 4 + numClasses]`.
   static List<DetectionResult> parseSingleOutput({
     required Object? rawOutput,
     required List<String> labels,
@@ -260,20 +260,28 @@ class RtdetrPostprocessor {
     final batch0 = rawOutput.first;
     if (batch0 is! List) return const [];
 
-    final isLogits = _hasLogitRange(batch0, startCol: 4);
+    final isCompactSixCol =
+        batch0.isNotEmpty && batch0.first is List && (batch0.first as List).length == 6;
+    final isLogits = !isCompactSixCol && _hasLogitRange(batch0, startCol: 4);
     final results = <DetectionResult>[];
 
     for (final row in batch0) {
       if (row is! List || row.length < 5) continue;
+      if (isCompactSixCol && row.length < 6) continue;
 
       var bestClass = -1;
       var bestScore = 0.0;
-      for (var c = 4; c < row.length; c++) {
-        final raw = (row[c] as num).toDouble();
-        final score = isLogits ? sigmoid(raw) : raw;
-        if (score > bestScore) {
-          bestScore = score;
-          bestClass = c - 4;
+      if (isCompactSixCol) {
+        bestScore = (row[4] as num).toDouble();
+        bestClass = (row[5] as num).round();
+      } else {
+        for (var c = 4; c < row.length; c++) {
+          final raw = (row[c] as num).toDouble();
+          final score = isLogits ? sigmoid(raw) : raw;
+          if (score > bestScore) {
+            bestScore = score;
+            bestClass = c - 4;
+          }
         }
       }
 
@@ -291,6 +299,10 @@ class RtdetrPostprocessor {
       final label = bestClass < labels.length
           ? labels[bestClass]
           : 'class_$bestClass';
+      final nutrition = nutritionLookup?.call(label);
+      if (labels.length > 20 && nutritionLookup != null && nutrition == null) {
+        continue;
+      }
 
       results.add(
         DetectionResult(
@@ -298,7 +310,7 @@ class RtdetrPostprocessor {
           classId: bestClass,
           label: label,
           confidence: bestScore.clamp(0.0, 1.0),
-          nutrition: nutritionLookup?.call(label),
+          nutrition: nutrition,
         ),
       );
     }
@@ -415,15 +427,13 @@ Float32List _imageToNchwFloats(img.Image source, int size) {
     interpolation: img.Interpolation.linear,
   );
   final planeSize = size * size;
+  final rgbBytes = resized.getBytes(order: img.ChannelOrder.rgb);
   final inputFloats = Float32List(3 * planeSize);
-  for (var y = 0; y < size; y++) {
-    for (var x = 0; x < size; x++) {
-      final pixel = resized.getPixel(x, y);
-      final idx = y * size + x;
-      inputFloats[idx] = pixel.r / 255.0;
-      inputFloats[planeSize + idx] = pixel.g / 255.0;
-      inputFloats[2 * planeSize + idx] = pixel.b / 255.0;
-    }
+  for (var i = 0; i < planeSize; i++) {
+    final base = i * 3;
+    inputFloats[i] = rgbBytes[base] / 255.0;
+    inputFloats[planeSize + i] = rgbBytes[base + 1] / 255.0;
+    inputFloats[2 * planeSize + i] = rgbBytes[base + 2] / 255.0;
   }
   return inputFloats;
 }

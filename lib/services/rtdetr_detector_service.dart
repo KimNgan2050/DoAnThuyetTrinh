@@ -15,11 +15,13 @@ class DetectionOutput {
   final List<DetectionResult> detections;
   final int inferenceMs;
   final double? imageAspectRatio;
+  final String? debugInfo;
 
   const DetectionOutput({
     required this.detections,
     required this.inferenceMs,
     this.imageAspectRatio,
+    this.debugInfo,
   });
 }
 
@@ -27,7 +29,7 @@ class DetectionOutput {
 class RtdetrDetectorService {
   static const String modelAssetPath = 'assets/models/food_rtdetr.onnx';
   static const String labelsAssetPath = 'assets/models/labels.txt';
-  static const int inputSize = 640;
+  static const int inputSize = 416;
   static const int maxDetections = 10;
 
   double confidenceThreshold = 0.45;
@@ -66,7 +68,6 @@ class RtdetrDetectorService {
       final supportDir = await getApplicationSupportDirectory();
       final modelFile = File(p.join(supportDir.path, 'food_rtdetr.onnx'));
       final modelData = await rootBundle.load(modelAssetPath);
-
       final needsCopy = !await modelFile.exists() ||
           await modelFile.length() != modelData.lengthInBytes;
       if (needsCopy) {
@@ -80,7 +81,8 @@ class RtdetrDetectorService {
       }
 
       final options = OrtSessionOptions()
-        ..setIntraOpNumThreads(2)
+        ..setSessionGraphOptimizationLevel(GraphOptimizationLevel.ortEnableAll)
+        ..setIntraOpNumThreads(4)
         ..setInterOpNumThreads(1);
       try {
         _session = OrtSession.fromFile(modelFile, options);
