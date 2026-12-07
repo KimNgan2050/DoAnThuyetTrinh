@@ -17,11 +17,13 @@ class DetectionOutput {
   final List<DetectionResult> detections;
   final int inferenceMs;
   final double? imageAspectRatio;
+  final String? debugInfo;
 
   const DetectionOutput({
     required this.detections,
     required this.inferenceMs,
     this.imageAspectRatio,
+    this.debugInfo,
   });
 }
 
@@ -60,8 +62,9 @@ class RtdetrDetectorService {
       OrtEnv.instance.init();
       final supportDir = await getApplicationSupportDirectory();
       final modelFile = File(p.join(supportDir.path, 'food_rtdetr.onnx'));
-      if (!await modelFile.exists() || await modelFile.length() == 0) {
-        final modelData = await rootBundle.load(modelAssetPath);
+      final modelData = await rootBundle.load(modelAssetPath);
+      if (!await modelFile.exists() ||
+          await modelFile.length() != modelData.lengthInBytes) {
         await modelFile.writeAsBytes(
           modelData.buffer.asUint8List(
             modelData.offsetInBytes,
@@ -71,7 +74,8 @@ class RtdetrDetectorService {
         );
       }
       final options = OrtSessionOptions()
-        ..setIntraOpNumThreads(2)
+        ..setSessionGraphOptimizationLevel(GraphOptimizationLevel.ortEnableAll)
+        ..setIntraOpNumThreads(4)
         ..setInterOpNumThreads(1);
       _session = OrtSession.fromFile(modelFile, options);
       options.release();
@@ -147,8 +151,20 @@ class RtdetrDetectorService {
     runOptions.release();
 
     final detections = <DetectionResult>[];
+    String? debugInfo;
     if (outputs.isNotEmpty && outputs.first != null) {
       final rawOutput = outputs.first!.value;
+      if (rawOutput is List && rawOutput.isNotEmpty && rawOutput.first is List) {
+        final b0 = rawOutput.first as List;
+        final rowLen = b0.isNotEmpty && b0.first is List ? (b0.first as List).length : 0;
+        final sample = b0.isNotEmpty && b0.first is List
+            ? (b0.first as List)
+                .take(8)
+                .map((e) => (e as num).toStringAsFixed(2))
+                .join(', ')
+            : '';
+        debugInfo = 'shape=[${rawOutput.length}, ${b0.length}, $rowLen] r0=[$sample]';
+      }
       detections.addAll(_parseRtdetrOutput(rawOutput));
     }
 
@@ -161,45 +177,57 @@ class RtdetrDetectorService {
       detections: detections,
       inferenceMs: sw.elapsedMilliseconds,
       imageAspectRatio: aspectRatio,
+      debugInfo: debugInfo,
     );
   }
 
-  /// Giải mã output [1, 300, 4 + numClasses] của RT-DETR.
+  /// Giải mã output [1, 300, 6] ([cx, cy, w, h, score, classId]) hoặc [1, 300, 4 + numClasses] của RT-DETR.
   List<DetectionResult> _parseRtdetrOutput(Object? rawOutput) {
     if (rawOutput is! List || rawOutput.isEmpty) return const [];
     final batch0 = rawOutput.first;
-    if (batch0 is! List) return const [];
+    if (batch0 is! List || batch0.isEmpty) return const [];
 
-    // Kiểm tra xem output đang là raw logits (có giá trị < 0 hoặc > 1) hay đã qua sigmoid.
+    final firstRow = batch0.first;
+    final isCompactSixCol = firstRow is List && firstRow.length == 6;
+
     var isLogits = false;
-    for (final row in batch0) {
-      if (row is! List || row.length < 5) continue;
-      for (var c = 4; c < row.length; c++) {
-        final v = (row[c] as num).toDouble();
-        if (v < 0.0 || v > 1.0) {
-          isLogits = true;
-          break;
+    if (!isCompactSixCol) {
+      for (final row in batch0) {
+        if (row is! List || row.length < 5) continue;
+        for (var c = 4; c < row.length; c++) {
+          final v = (row[c] as num).toDouble();
+          if (v < 0.0 || v > 1.0) {
+            isLogits = true;
+            break;
+          }
         }
+        if (isLogits) break;
       }
-      if (isLogits) break;
     }
 
     final results = <DetectionResult>[];
     for (final row in batch0) {
-      if (row is! List || row.length < 5) continue;
+      if (row is! List || row.length < 6) continue;
       final cx = (row[0] as num).toDouble();
       final cy = (row[1] as num).toDouble();
       final w = (row[2] as num).toDouble();
       final h = (row[3] as num).toDouble();
 
-      var bestClass = -1;
-      var bestScore = 0.0;
-      for (var c = 4; c < row.length; c++) {
-        final raw = (row[c] as num).toDouble();
-        final score = isLogits ? _sigmoid(raw) : raw;
-        if (score > bestScore) {
-          bestScore = score;
-          bestClass = c - 4;
+      int bestClass = -1;
+      double bestScore = 0.0;
+
+      if (isCompactSixCol) {
+        // Ultralytics >=8.3 end2end RT-DETR ONNX: [cx, cy, w, h, score, class_id]
+        bestScore = (row[4] as num).toDouble();
+        bestClass = (row[5] as num).round();
+      } else {
+        for (var c = 4; c < row.length; c++) {
+          final raw = (row[c] as num).toDouble();
+          final score = isLogits ? _sigmoid(raw) : raw;
+          if (score > bestScore) {
+            bestScore = score;
+            bestClass = c - 4;
+          }
         }
       }
 
@@ -217,6 +245,7 @@ class RtdetrDetectorService {
           ? _labels[bestClass]
           : 'class_$bestClass';
       final nutrition = NutritionService.instance.lookup(label);
+      if (_labels.length > 20 && nutrition == null) continue;
 
       results.add(
         DetectionResult(
@@ -323,8 +352,9 @@ class _PreprocessedImage {
 _PreprocessedImage? _preprocessImageBytes(Uint8List imageBytes) {
   final decoded = img.decodeImage(imageBytes);
   if (decoded == null) return null;
-  final ratio = decoded.height > 0 ? decoded.width / decoded.height : 1.0;
-  return _PreprocessedImage(_imageToNchwFloats(decoded), ratio);
+  final oriented = img.bakeOrientation(decoded);
+  final ratio = oriented.height > 0 ? oriented.width / oriented.height : 1.0;
+  return _PreprocessedImage(_imageToNchwFloats(oriented), ratio);
 }
 
 Float32List _preprocessYuvCamera(_YuvParams p) {
@@ -360,15 +390,13 @@ Float32List _imageToNchwFloats(img.Image source) {
     interpolation: img.Interpolation.linear,
   );
   const planeSize = size * size;
+  final rgbBytes = resized.getBytes(order: img.ChannelOrder.rgb);
   final inputFloats = Float32List(3 * planeSize);
-  for (var y = 0; y < size; y++) {
-    for (var x = 0; x < size; x++) {
-      final pixel = resized.getPixel(x, y);
-      final idx = y * size + x;
-      inputFloats[idx] = pixel.r / 255.0;
-      inputFloats[planeSize + idx] = pixel.g / 255.0;
-      inputFloats[2 * planeSize + idx] = pixel.b / 255.0;
-    }
+  for (var i = 0; i < planeSize; i++) {
+    final base = i * 3;
+    inputFloats[i] = rgbBytes[base] / 255.0;
+    inputFloats[planeSize + i] = rgbBytes[base + 1] / 255.0;
+    inputFloats[2 * planeSize + i] = rgbBytes[base + 2] / 255.0;
   }
   return inputFloats;
 }
