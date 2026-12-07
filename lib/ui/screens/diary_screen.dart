@@ -3,10 +3,13 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/food_detection.dart';
+import '../../models/user_profile.dart';
 import '../../services/diary_database.dart';
 import '../theme/app_theme.dart';
+import '../widgets/goal_settings_sheet.dart';
+import '../widgets/weekly_calorie_chart.dart';
 
-/// Màn hình nhật ký ăn uống và tổng hợp Calo trong ngày.
+/// Màn hình nhật ký ăn uống, mục tiêu BMI/TDEE và thống kê 7 ngày.
 class DiaryScreen extends StatefulWidget {
   final int refreshTick;
 
@@ -17,37 +20,107 @@ class DiaryScreen extends StatefulWidget {
 }
 
 class _DiaryScreenState extends State<DiaryScreen> {
-  static const double _dailyCalorieGoal = 2000;
+  late DateTime _selectedDate;
+  UserNutritionProfile _profile = const UserNutritionProfile();
   List<MealLogEntry> _logs = [];
+  List<DailyCalorieSummary> _weeklySummaries = [];
   bool _loading = true;
+
+  static DateTime _dateOnly(DateTime dt) => DateTime(dt.year, dt.month, dt.day);
 
   @override
   void initState() {
     super.initState();
-    _loadToday();
+    _selectedDate = _dateOnly(DateTime.now());
+    _loadData();
   }
 
   @override
   void didUpdateWidget(covariant DiaryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.refreshTick != widget.refreshTick) {
-      _loadToday();
+      _loadData();
     }
   }
 
-  Future<void> _loadToday() async {
-    final rows = await DiaryDatabase.instance.getLogsForDate(DateTime.now());
+  Future<void> _loadData() async {
+    final today = _dateOnly(DateTime.now());
+    final diff = today.difference(_selectedDate).inDays;
+    final chartEndDate = (diff >= 0 && diff < 7) ? today : _selectedDate;
+
+    final profileFuture = DiaryDatabase.instance.getUserProfile();
+    final logsFuture = DiaryDatabase.instance.getLogsForDate(_selectedDate);
+    final weeklyFuture = DiaryDatabase.instance.getDailyCaloriesForRange(
+      chartEndDate,
+      days: 7,
+    );
+
+    final profile = await profileFuture;
+    final rows = await logsFuture;
+    final weekly = await weeklyFuture;
+
     if (mounted) {
       setState(() {
+        _profile = profile;
         _logs = rows;
+        _weeklySummaries = weekly;
         _loading = false;
       });
     }
   }
 
+  void _shiftDate(int deltaDays) {
+    final today = _dateOnly(DateTime.now());
+    final candidate = _dateOnly(_selectedDate.add(Duration(days: deltaDays)));
+    if (candidate.isAfter(today)) return;
+    setState(() {
+      _selectedDate = candidate;
+      _loading = true;
+    });
+    _loadData();
+  }
+
+  Future<void> _pickDate() async {
+    final today = _dateOnly(DateTime.now());
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate.isAfter(today) ? today : _selectedDate,
+      firstDate: DateTime(2024),
+      lastDate: today,
+    );
+    if (picked == null) return;
+    setState(() {
+      _selectedDate = _dateOnly(picked);
+      _loading = true;
+    });
+    _loadData();
+  }
+
+  Future<void> _openGoalSettings() async {
+    final updated = await showModalBottomSheet<UserNutritionProfile>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => GoalSettingsSheet(initialProfile: _profile),
+    );
+    if (updated == null) return;
+    await DiaryDatabase.instance.saveUserProfile(updated);
+    await _loadData();
+  }
+
   Future<void> _deleteEntry(int id) async {
     await DiaryDatabase.instance.deleteLog(id);
-    await _loadToday();
+    await _loadData();
+  }
+
+  static String _formatDateFull(DateTime d) {
+    return '${d.day.toString().padLeft(2, '0')}/'
+        '${d.month.toString().padLeft(2, '0')}/'
+        '${d.year}';
+  }
+
+  static String _formatDateShort(DateTime d) {
+    return '${d.day.toString().padLeft(2, '0')}/'
+        '${d.month.toString().padLeft(2, '0')}';
   }
 
   @override
@@ -57,9 +130,19 @@ class _DiaryScreenState extends State<DiaryScreen> {
     final totalCarb = _logs.fold<double>(0, (sum, e) => sum + e.carbs);
     final totalFat = _logs.fold<double>(0, (sum, e) => sum + e.fat);
 
-    final now = DateTime.now();
-    final dateStr =
-        '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}';
+    final goal = _profile.dailyCalorieGoal;
+    final isOverLimit = totalCal > goal;
+    final today = _dateOnly(DateTime.now());
+    final yesterday = today.subtract(const Duration(days: 1));
+    final isToday = _selectedDate == today;
+    final isYesterday = _selectedDate == yesterday;
+    final canGoForward = _selectedDate.isBefore(today);
+
+    final dateStr = _formatDateFull(_selectedDate);
+    final dateShort = _formatDateShort(_selectedDate);
+    final datePillLabel = isToday
+        ? 'Hôm nay • $dateStr'
+        : (isYesterday ? 'Hôm qua • $dateShort' : dateStr);
 
     return SafeArea(
       bottom: false,
@@ -70,67 +153,133 @@ class _DiaryScreenState extends State<DiaryScreen> {
             children: [
               Expanded(
                 child: Text(
-                  'Nhật ký hôm nay',
+                  'Nhật ký dinh dưỡng',
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         color: AppColors.textPrimary,
                         fontWeight: FontWeight.bold,
                       ),
                 ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
+              TextButton.icon(
+                onPressed: _openGoalSettings,
+                style: TextButton.styleFrom(
+                  backgroundColor: AppColors.surface,
+                  foregroundColor: AppColors.lavender,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                    side: const BorderSide(color: AppColors.surfaceElevated),
+                  ),
                 ),
-                decoration: BoxDecoration(
-                  color: AppColors.surface,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: AppColors.surfaceElevated),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: const BoxDecoration(
-                        color: AppColors.lavender,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      dateStr,
-                      style: const TextStyle(
-                        color: AppColors.textSecondary,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
+                icon: const Icon(Icons.tune_rounded, size: 17),
+                label: const Text(
+                  'Cài đặt mục tiêu',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: AppColors.surfaceElevated),
+            ),
+            child: Row(
+              children: [
+                IconButton(
+                  onPressed: () => _shiftDate(-1),
+                  icon: const Icon(Icons.chevron_left),
+                  color: AppColors.textPrimary,
+                  tooltip: 'Hôm trước',
+                ),
+                Expanded(
+                  child: InkWell(
+                    onTap: _pickDate,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(
+                            Icons.calendar_today_outlined,
+                            size: 15,
+                            color: AppColors.lavender,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            datePillLabel,
+                            style: const TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: canGoForward ? () => _shiftDate(1) : null,
+                  icon: const Icon(Icons.chevron_right),
+                  color: canGoForward
+                      ? AppColors.textPrimary
+                      : AppColors.surfaceElevated,
+                  tooltip: 'Hôm sau',
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
           Container(
             padding: const EdgeInsets.all(18),
             decoration: BoxDecoration(
               color: AppColors.lavender,
               borderRadius: BorderRadius.circular(24),
+              border: isOverLimit
+                  ? Border.all(color: AppColors.danger, width: 2)
+                  : null,
             ),
             child: Column(
               children: [
-                const Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    'Tổng Calo hôm nay',
-                    style: TextStyle(
-                      color: AppColors.inkDark,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Tổng Calo ${isToday ? "hôm nay" : dateShort}',
+                        style: const TextStyle(
+                          color: AppColors.inkDark,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
-                  ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.inkDark.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        'BMI ${_profile.bmi.toStringAsFixed(1)} • ${_profile.goalLabelVi}',
+                        style: const TextStyle(
+                          color: AppColors.inkDark,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 10),
                 SizedBox(
@@ -142,8 +291,8 @@ class _DiaryScreenState extends State<DiaryScreen> {
                       Positioned.fill(
                         child: CustomPaint(
                           painter: _CalorieArcGaugePainter(
-                            progress:
-                                (totalCal / _dailyCalorieGoal).clamp(0.0, 1.0),
+                            progress: (totalCal / goal).clamp(0.0, 1.0),
+                            isOverLimit: isOverLimit,
                           ),
                         ),
                       ),
@@ -154,8 +303,10 @@ class _DiaryScreenState extends State<DiaryScreen> {
                           children: [
                             Text(
                               totalCal.toStringAsFixed(0),
-                              style: const TextStyle(
-                                color: AppColors.inkDark,
+                              style: TextStyle(
+                                color: isOverLimit
+                                    ? AppColors.danger
+                                    : AppColors.inkDark,
                                 fontSize: 32,
                                 fontWeight: FontWeight.bold,
                                 height: 1.0,
@@ -163,9 +314,9 @@ class _DiaryScreenState extends State<DiaryScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'kcal / ${_dailyCalorieGoal.toInt()}',
+                              'kcal / ${goal.toStringAsFixed(0)}',
                               style: TextStyle(
-                                color: AppColors.inkDark.withValues(alpha: 0.7),
+                                color: AppColors.inkDark.withValues(alpha: 0.72),
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -174,6 +325,29 @@ class _DiaryScreenState extends State<DiaryScreen> {
                         ),
                       ),
                     ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isOverLimit
+                        ? AppColors.danger
+                        : AppColors.inkDark.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    isOverLimit
+                        ? 'Vượt mục tiêu +${(totalCal - goal).toStringAsFixed(0)} kcal'
+                        : 'Còn lại ${(goal - totalCal).toStringAsFixed(0)} kcal • ${_profile.bmiCategoryVi}',
+                    style: TextStyle(
+                      color: isOverLimit ? Colors.white : AppColors.inkDark,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ],
@@ -186,7 +360,7 @@ class _DiaryScreenState extends State<DiaryScreen> {
                 child: _MacroBentoTile(
                   label: 'Protein',
                   value: '${totalPro.toStringAsFixed(1)}g',
-                  progress: (totalPro / 120.0).clamp(0.0, 1.0),
+                  progress: (totalPro / _profile.proteinGoalG).clamp(0.0, 1.0),
                   color: AppColors.mint,
                   textColor: AppColors.inkDark,
                 ),
@@ -196,7 +370,7 @@ class _DiaryScreenState extends State<DiaryScreen> {
                 child: _MacroBentoTile(
                   label: 'Carbs',
                   value: '${totalCarb.toStringAsFixed(1)}g',
-                  progress: (totalCarb / 250.0).clamp(0.0, 1.0),
+                  progress: (totalCarb / _profile.carbsGoalG).clamp(0.0, 1.0),
                   color: AppColors.yellow,
                   textColor: AppColors.inkDark,
                 ),
@@ -206,12 +380,25 @@ class _DiaryScreenState extends State<DiaryScreen> {
                 child: _MacroBentoTile(
                   label: 'Fat',
                   value: '${totalFat.toStringAsFixed(1)}g',
-                  progress: (totalFat / 70.0).clamp(0.0, 1.0),
+                  progress: (totalFat / _profile.fatGoalG).clamp(0.0, 1.0),
                   color: AppColors.primary,
                   textColor: Colors.white,
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 16),
+          WeeklyCalorieChart(
+            summaries: _weeklySummaries,
+            dailyGoal: goal,
+            selectedDate: _selectedDate,
+            onSelectDate: (d) {
+              setState(() {
+                _selectedDate = _dateOnly(d);
+                _loading = true;
+              });
+              _loadData();
+            },
           ),
           const SizedBox(height: 20),
           Text(
@@ -237,18 +424,20 @@ class _DiaryScreenState extends State<DiaryScreen> {
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(color: AppColors.surfaceElevated),
               ),
-              child: const Column(
+              child: Column(
                 children: [
-                  Icon(
+                  const Icon(
                     Icons.restaurant_outlined,
                     size: 36,
                     color: AppColors.textSecondary,
                   ),
-                  SizedBox(height: 8),
+                  const SizedBox(height: 8),
                   Text(
-                    'Chưa có món ăn nào được lưu hôm nay.',
+                    isToday
+                        ? 'Chưa có món ăn nào được lưu hôm nay.'
+                        : 'Không có món ăn nào được lưu ngày $dateStr.',
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: AppColors.textSecondary),
+                    style: const TextStyle(color: AppColors.textSecondary),
                   ),
                 ],
               ),
@@ -401,8 +590,12 @@ class _MacroBentoTile extends StatelessWidget {
 
 class _CalorieArcGaugePainter extends CustomPainter {
   final double progress;
+  final bool isOverLimit;
 
-  const _CalorieArcGaugePainter({required this.progress});
+  const _CalorieArcGaugePainter({
+    required this.progress,
+    this.isOverLimit = false,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -421,7 +614,7 @@ class _CalorieArcGaugePainter extends CustomPainter {
     canvas.drawArc(rect, math.pi, math.pi, false, trackPaint);
 
     final activePaint = Paint()
-      ..color = AppColors.inkDark
+      ..color = isOverLimit ? AppColors.danger : AppColors.inkDark
       ..style = PaintingStyle.stroke
       ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round;
@@ -436,6 +629,7 @@ class _CalorieArcGaugePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _CalorieArcGaugePainter oldDelegate) {
-    return oldDelegate.progress != progress;
+    return oldDelegate.progress != progress ||
+        oldDelegate.isOverLimit != isOverLimit;
   }
 }
