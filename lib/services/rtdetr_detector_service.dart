@@ -1,17 +1,15 @@
 import 'dart:io';
-import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 import 'package:onnxruntime/onnxruntime.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/food_detection.dart';
 import 'nutrition_service.dart';
+import 'rtdetr_postprocessor.dart';
 
 class DetectionOutput {
   final List<DetectionResult> detections;
@@ -29,9 +27,10 @@ class DetectionOutput {
 class RtdetrDetectorService {
   static const String modelAssetPath = 'assets/models/food_rtdetr.onnx';
   static const String labelsAssetPath = 'assets/models/labels.txt';
-  static const int inputSize = 416;
-  static const double confidenceThreshold = 0.55;
-  static const int maxDetections = 8;
+  static const int inputSize = 640;
+  static const int maxDetections = 10;
+
+  double confidenceThreshold = 0.45;
 
   OrtSession? _session;
   List<String> _labels = [];
@@ -42,7 +41,13 @@ class RtdetrDetectorService {
   String? get loadError => _loadError;
   List<String> get labels => List.unmodifiable(_labels);
 
-  /// Khởi tạo ONNX Runtime, nạp nhãn và file model nếu đã có trong assets.
+  String get modelFormatLabel {
+    final session = _session;
+    if (session == null) return 'Chưa có file .onnx';
+    return session.outputCount >= 2 ? 'RT-DETR R18 ONNX' : 'RT-DETR ONNX';
+  }
+
+  /// Khởi tạo ONNX Runtime, nạp nhãn và đồng bộ file model vào bộ nhớ ứng dụng.
   Future<void> initialize() async {
     if (_initialized) return;
     _initialized = true;
@@ -60,8 +65,11 @@ class RtdetrDetectorService {
       OrtEnv.instance.init();
       final supportDir = await getApplicationSupportDirectory();
       final modelFile = File(p.join(supportDir.path, 'food_rtdetr.onnx'));
-      if (!await modelFile.exists() || await modelFile.length() == 0) {
-        final modelData = await rootBundle.load(modelAssetPath);
+      final modelData = await rootBundle.load(modelAssetPath);
+
+      final needsCopy = !await modelFile.exists() ||
+          await modelFile.length() != modelData.lengthInBytes;
+      if (needsCopy) {
         await modelFile.writeAsBytes(
           modelData.buffer.asUint8List(
             modelData.offsetInBytes,
@@ -70,13 +78,19 @@ class RtdetrDetectorService {
           flush: true,
         );
       }
+
       final options = OrtSessionOptions()
         ..setIntraOpNumThreads(2)
         ..setInterOpNumThreads(1);
-      _session = OrtSession.fromFile(modelFile, options);
-      options.release();
+      try {
+        _session = OrtSession.fromFile(modelFile, options);
+      } finally {
+        options.release();
+      }
       _loadError = null;
-      debugPrint('RtdetrDetectorService: Loaded model successfully!');
+      debugPrint(
+        'RtdetrDetectorService: Loaded ${_session?.inputNames} -> ${_session?.outputNames}',
+      );
     } catch (e, st) {
       _session = null;
       _loadError = e.toString();
@@ -90,37 +104,64 @@ class RtdetrDetectorService {
       return const DetectionOutput(detections: [], inferenceMs: 0);
     }
     final sw = Stopwatch()..start();
-    final prep = await compute(_preprocessImageBytes, imageBytes);
+    final prep = await compute(_preprocessBytesTask, imageBytes);
     if (prep == null) {
       return const DetectionOutput(detections: [], inferenceMs: 0);
     }
     return _runTensor(prep.floats, sw, aspectRatio: prep.aspectRatio);
   }
 
-  /// Nhận diện từ khung hình Camera stream (YUV420 trên Android).
+  /// Nhận diện từ khung hình Camera stream (YUV420, NV21 hoặc BGRA8888).
   Future<DetectionOutput> detectFromCameraImage(
     CameraImage cameraImage, {
     int sensorOrientation = 90,
+    bool isFrontCamera = false,
   }) async {
-    if (_session == null) {
+    if (_session == null || cameraImage.planes.isEmpty) {
       return const DetectionOutput(detections: [], inferenceMs: 0);
     }
     final sw = Stopwatch()..start();
-    final yPlane = Uint8List.fromList(cameraImage.planes[0].bytes);
-    final uPlane = Uint8List.fromList(cameraImage.planes[1].bytes);
-    final vPlane = Uint8List.fromList(cameraImage.planes[2].bytes);
-    final params = _YuvParams(
-      width: cameraImage.width,
-      height: cameraImage.height,
-      yRowStride: cameraImage.planes[0].bytesPerRow,
-      uvRowStride: cameraImage.planes[1].bytesPerRow,
-      uvPixelStride: cameraImage.planes[1].bytesPerPixel ?? 1,
-      sensorOrientation: sensorOrientation,
-      y: yPlane,
-      u: uPlane,
-      v: vPlane,
-    );
-    final inputFloats = await compute(_preprocessYuvCamera, params);
+
+    final Float32List inputFloats;
+    if (cameraImage.planes.length >= 3) {
+      final params = YuvFrameParams(
+        width: cameraImage.width,
+        height: cameraImage.height,
+        yRowStride: cameraImage.planes[0].bytesPerRow,
+        uvRowStride: cameraImage.planes[1].bytesPerRow,
+        uvPixelStride: cameraImage.planes[1].bytesPerPixel ?? 1,
+        sensorOrientation: sensorOrientation,
+        isFrontCamera: isFrontCamera,
+        y: Uint8List.fromList(cameraImage.planes[0].bytes),
+        u: Uint8List.fromList(cameraImage.planes[1].bytes),
+        v: Uint8List.fromList(cameraImage.planes[2].bytes),
+        inputSize: inputSize,
+      );
+      inputFloats = await compute(preprocessYuvToNchw, params);
+    } else if (cameraImage.format.group == ImageFormatGroup.bgra8888) {
+      final params = BgraFrameParams(
+        width: cameraImage.width,
+        height: cameraImage.height,
+        bytesPerRow: cameraImage.planes[0].bytesPerRow,
+        sensorOrientation: sensorOrientation,
+        isFrontCamera: isFrontCamera,
+        bytes: Uint8List.fromList(cameraImage.planes[0].bytes),
+        inputSize: inputSize,
+      );
+      inputFloats = await compute(preprocessBgraToNchw, params);
+    } else {
+      final params = Nv21FrameParams(
+        width: cameraImage.width,
+        height: cameraImage.height,
+        yRowStride: cameraImage.planes[0].bytesPerRow,
+        sensorOrientation: sensorOrientation,
+        isFrontCamera: isFrontCamera,
+        bytes: Uint8List.fromList(cameraImage.planes[0].bytes),
+        inputSize: inputSize,
+      );
+      inputFloats = await compute(preprocessNv21ToNchw, params);
+    }
+
     return _runTensor(inputFloats, sw);
   }
 
@@ -140,144 +181,35 @@ class RtdetrDetectorService {
       [1, 3, inputSize, inputSize],
     );
     final runOptions = OrtRunOptions();
-    final outputs =
-        await session.runAsync(runOptions, {inputName: inputOrt}) ?? [];
+    List<OrtValue?> outputs = const [];
 
-    inputOrt.release();
-    runOptions.release();
-
-    final detections = <DetectionResult>[];
-    if (outputs.isNotEmpty && outputs.first != null) {
-      final rawOutput = outputs.first!.value;
-      detections.addAll(_parseRtdetrOutput(rawOutput));
-    }
-
-    for (final out in outputs) {
-      out?.release();
-    }
-
-    sw.stop();
-    return DetectionOutput(
-      detections: detections,
-      inferenceMs: sw.elapsedMilliseconds,
-      imageAspectRatio: aspectRatio,
-    );
-  }
-
-  /// Giải mã output [1, 300, 4 + numClasses] của RT-DETR.
-  List<DetectionResult> _parseRtdetrOutput(Object? rawOutput) {
-    if (rawOutput is! List || rawOutput.isEmpty) return const [];
-    final batch0 = rawOutput.first;
-    if (batch0 is! List) return const [];
-
-    // Kiểm tra xem output đang là raw logits (có giá trị < 0 hoặc > 1) hay đã qua sigmoid.
-    var isLogits = false;
-    for (final row in batch0) {
-      if (row is! List || row.length < 5) continue;
-      for (var c = 4; c < row.length; c++) {
-        final v = (row[c] as num).toDouble();
-        if (v < 0.0 || v > 1.0) {
-          isLogits = true;
-          break;
-        }
-      }
-      if (isLogits) break;
-    }
-
-    final results = <DetectionResult>[];
-    for (final row in batch0) {
-      if (row is! List || row.length < 5) continue;
-      final cx = (row[0] as num).toDouble();
-      final cy = (row[1] as num).toDouble();
-      final w = (row[2] as num).toDouble();
-      final h = (row[3] as num).toDouble();
-
-      var bestClass = -1;
-      var bestScore = 0.0;
-      for (var c = 4; c < row.length; c++) {
-        final raw = (row[c] as num).toDouble();
-        final score = isLogits ? _sigmoid(raw) : raw;
-        if (score > bestScore) {
-          bestScore = score;
-          bestClass = c - 4;
-        }
-      }
-
-      if (bestClass < 0 || bestScore < confidenceThreshold) continue;
-
-      final isPixelScale = cx > 1.5 || cy > 1.5 || w > 1.5 || h > 1.5;
-      final scale = isPixelScale ? inputSize.toDouble() : 1.0;
-
-      final left = math.max(0.0, (cx - w / 2) / scale);
-      final top = math.max(0.0, (cy - h / 2) / scale);
-      final right = math.min(1.0, (cx + w / 2) / scale);
-      final bottom = math.min(1.0, (cy + h / 2) / scale);
-
-      final label = bestClass < _labels.length
-          ? _labels[bestClass]
-          : 'class_$bestClass';
-      final nutrition = NutritionService.instance.lookup(label);
-
-      results.add(
-        DetectionResult(
-          normalizedBox: Rect.fromLTRB(left, top, right, bottom),
-          classId: bestClass,
-          label: label,
-          confidence: bestScore.clamp(0.0, 1.0),
-          nutrition: nutrition,
-        ),
+    try {
+      outputs =
+          await session.runAsync(runOptions, {inputName: inputOrt}) ?? const [];
+      final rawValues = outputs.map((e) => e?.value).toList(growable: false);
+      final detections = RtdetrPostprocessor.parseOutputs(
+        outputs: rawValues,
+        outputNames: session.outputNames,
+        labels: _labels,
+        confidenceThreshold: confidenceThreshold,
+        maxDetections: maxDetections,
+        inputSize: inputSize,
+        nutritionLookup: NutritionService.instance.lookup,
       );
-    }
 
-    results.sort((a, b) => b.confidence.compareTo(a.confidence));
-    return _deduplicateByIoU(results, iouThreshold: 0.55);
-  }
-
-  static double _sigmoid(double x) {
-    if (x >= 0) {
-      final z = math.exp(-x);
-      return 1.0 / (1.0 + z);
-    } else {
-      final z = math.exp(x);
-      return z / (1.0 + z);
-    }
-  }
-
-  static List<DetectionResult> _deduplicateByIoU(
-    List<DetectionResult> sorted, {
-    required double iouThreshold,
-  }) {
-    final kept = <DetectionResult>[];
-    for (final candidate in sorted) {
-      var overlaps = false;
-      for (final existing in kept) {
-        if (existing.classId == candidate.classId &&
-            _iou(existing.normalizedBox, candidate.normalizedBox) >
-                iouThreshold) {
-          overlaps = true;
-          break;
-        }
-      }
-      if (!overlaps) {
-        kept.add(candidate);
-        if (kept.length >= maxDetections) break;
+      sw.stop();
+      return DetectionOutput(
+        detections: detections,
+        inferenceMs: sw.elapsedMilliseconds,
+        imageAspectRatio: aspectRatio,
+      );
+    } finally {
+      inputOrt.release();
+      runOptions.release();
+      for (final out in outputs) {
+        out?.release();
       }
     }
-    return kept;
-  }
-
-  static double _iou(Rect a, Rect b) {
-    final interLeft = math.max(a.left, b.left);
-    final interTop = math.max(a.top, b.top);
-    final interRight = math.min(a.right, b.right);
-    final interBottom = math.min(a.bottom, b.bottom);
-    final interW = math.max(0.0, interRight - interLeft);
-    final interH = math.max(0.0, interBottom - interTop);
-    final interArea = interW * interH;
-    if (interArea <= 0) return 0.0;
-    final unionArea =
-        a.width * a.height + b.width * b.height - interArea;
-    return unionArea > 0 ? interArea / unionArea : 0.0;
   }
 
   void dispose() {
@@ -290,85 +222,6 @@ class RtdetrDetectorService {
   }
 }
 
-class _YuvParams {
-  final int width;
-  final int height;
-  final int yRowStride;
-  final int uvRowStride;
-  final int uvPixelStride;
-  final int sensorOrientation;
-  final Uint8List y;
-  final Uint8List u;
-  final Uint8List v;
-
-  const _YuvParams({
-    required this.width,
-    required this.height,
-    required this.yRowStride,
-    required this.uvRowStride,
-    required this.uvPixelStride,
-    required this.sensorOrientation,
-    required this.y,
-    required this.u,
-    required this.v,
-  });
-}
-
-class _PreprocessedImage {
-  final Float32List floats;
-  final double aspectRatio;
-  const _PreprocessedImage(this.floats, this.aspectRatio);
-}
-
-_PreprocessedImage? _preprocessImageBytes(Uint8List imageBytes) {
-  final decoded = img.decodeImage(imageBytes);
-  if (decoded == null) return null;
-  final ratio = decoded.height > 0 ? decoded.width / decoded.height : 1.0;
-  return _PreprocessedImage(_imageToNchwFloats(decoded), ratio);
-}
-
-Float32List _preprocessYuvCamera(_YuvParams p) {
-  final out = img.Image(width: p.width, height: p.height);
-  for (var y = 0; y < p.height; y++) {
-    final yRowOffset = y * p.yRowStride;
-    final uvRowOffset = (y >> 1) * p.uvRowStride;
-    for (var x = 0; x < p.width; x++) {
-      final uvIndex = uvRowOffset + (x >> 1) * p.uvPixelStride;
-      final yp = p.y[yRowOffset + x];
-      final up = p.u[uvIndex];
-      final vp = p.v[uvIndex];
-
-      final r = (yp + 1.402 * (vp - 128)).round().clamp(0, 255);
-      final g =
-          (yp - 0.344136 * (up - 128) - 0.714136 * (vp - 128)).round().clamp(0, 255);
-      final b = (yp + 1.772 * (up - 128)).round().clamp(0, 255);
-      out.setPixelRgb(x, y, r, g, b);
-    }
-  }
-  final rotated = p.sensorOrientation != 0
-      ? img.copyRotate(out, angle: p.sensorOrientation)
-      : out;
-  return _imageToNchwFloats(rotated);
-}
-
-Float32List _imageToNchwFloats(img.Image source) {
-  const size = RtdetrDetectorService.inputSize;
-  final resized = img.copyResize(
-    source,
-    width: size,
-    height: size,
-    interpolation: img.Interpolation.linear,
-  );
-  const planeSize = size * size;
-  final inputFloats = Float32List(3 * planeSize);
-  for (var y = 0; y < size; y++) {
-    for (var x = 0; x < size; x++) {
-      final pixel = resized.getPixel(x, y);
-      final idx = y * size + x;
-      inputFloats[idx] = pixel.r / 255.0;
-      inputFloats[planeSize + idx] = pixel.g / 255.0;
-      inputFloats[2 * planeSize + idx] = pixel.b / 255.0;
-    }
-  }
-  return inputFloats;
+PreprocessedImage? _preprocessBytesTask(Uint8List bytes) {
+  return preprocessImageBytes(bytes, inputSize: RtdetrDetectorService.inputSize);
 }

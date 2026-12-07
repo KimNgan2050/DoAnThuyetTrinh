@@ -47,4 +47,4 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-Add-Content .gitignore "assets/models/food_rtdetr.onnx"
+assets/models/food_rtdetr.onnx

@@ -1,3 +1,5 @@
+import java.io.File
+
 allprojects {
     repositories {
         google()
@@ -12,7 +14,13 @@ val newBuildDir: Directory =
 rootProject.layout.buildDirectory.value(newBuildDir)
 
 subprojects {
-    val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
+    val hasNonAscii = newBuildDir.asFile.absolutePath.any { it.code > 127 }
+    val newSubprojectBuildDir: Directory = if (hasNonAscii && project.name != "app") {
+        val asciiDir = File(System.getProperty("java.io.tmpdir"), "datt_flutter_build/${project.name}")
+        rootProject.layout.buildDirectory.dir(asciiDir.absolutePath).get()
+    } else {
+        newBuildDir.dir(project.name)
+    }
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 }
 subprojects {

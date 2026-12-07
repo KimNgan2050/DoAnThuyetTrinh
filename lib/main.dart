@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'services/rtdetr_detector_service.dart';
 import 'ui/screens/camera_scan_screen.dart';
 import 'ui/screens/diary_screen.dart';
 import 'ui/screens/gallery_detect_screen.dart';
+import 'ui/theme/app_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -18,10 +19,7 @@ class FoodVisionApp extends StatelessWidget {
     return MaterialApp(
       title: 'Food Vision AI',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF10B981),
-        useMaterial3: true,
-      ),
+      theme: AppTheme.darkTheme,
       home: const HomeShell(),
     );
   }
@@ -63,18 +61,15 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     if (!_ready) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+        backgroundColor: AppColors.background,
+        body: Center(
+          child: CircularProgressIndicator(color: AppColors.primary),
+        ),
       );
     }
 
-    final titles = [
-      'Quét thực phẩm Real-time',
-      'Nhận diện từ ảnh',
-      'Nhật ký dinh dưỡng',
-    ];
-
     return Scaffold(
-      appBar: AppBar(title: Text(titles[_currentIndex])),
+      backgroundColor: AppColors.background,
       body: IndexedStack(
         index: _currentIndex,
         children: [
@@ -90,23 +85,96 @@ class _HomeShellState extends State<HomeShell> {
           DiaryScreen(refreshTick: _diaryRefreshTick),
         ],
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _currentIndex,
-        onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.qr_code_scanner),
-            label: 'Camera',
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
+          child: Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(36),
+              border: Border.all(color: AppColors.surfaceElevated),
+            ),
+            child: Row(
+              children: [
+                _FloatingNavItem(
+                  icon: Icons.center_focus_strong_outlined,
+                  label: 'Quét AI',
+                  selected: _currentIndex == 0,
+                  onTap: () => setState(() => _currentIndex = 0),
+                ),
+                _FloatingNavItem(
+                  icon: Icons.photo_library_outlined,
+                  label: 'Ảnh',
+                  selected: _currentIndex == 1,
+                  onTap: () => setState(() => _currentIndex = 1),
+                ),
+                _FloatingNavItem(
+                  icon: Icons.restaurant_menu_outlined,
+                  label: 'Nhật ký',
+                  selected: _currentIndex == 2,
+                  onTap: () => setState(() => _currentIndex = 2),
+                ),
+              ],
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.photo_library_outlined),
-            label: 'Chọn ảnh',
+        ),
+      ),
+    );
+  }
+}
+
+class _FloatingNavItem extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _FloatingNavItem({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+          decoration: BoxDecoration(
+            color: selected ? AppColors.primary : Colors.transparent,
+            borderRadius: BorderRadius.circular(30),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.restaurant_menu),
-            label: 'Nhật ký',
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 20,
+                color: selected ? Colors.white : AppColors.textSecondary,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: selected ? Colors.white : AppColors.textSecondary,
+                    fontSize: 13,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
