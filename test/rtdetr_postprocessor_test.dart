@@ -215,4 +215,166 @@ void main() {
       expect(roundTrip.createdAt, now);
     });
   });
+
+  group('Food101Postprocessor & Two-Stage Fusion', () {
+    test('parseLogits computes softmax and returns top-1 Food-101 prediction', () {
+      final logits = List<double>.filled(101, -3.0);
+      logits[90] = 4.5; // spaghetti_bolognese
+      final labels = List<String>.generate(101, (i) => i == 90 ? 'spaghetti_bolognese' : 'dish_$i');
+
+      final pred = Food101Postprocessor.parseLogits([logits], labels);
+      expect(pred, isNotNull);
+      expect(pred!.classId, 90);
+      expect(pred.label, 'spaghetti_bolognese');
+      expect(pred.confidence, greaterThan(0.9));
+    });
+
+    test('preprocessCropForClassifier crops box and applies ImageNet normalization', () {
+      final image = img.Image(width: 100, height: 100);
+      img.fill(image, color: img.ColorRgb8(255, 255, 255));
+      final floats = preprocessCropForClassifier(
+        image,
+        const Rect.fromLTRB(0.2, 0.2, 0.8, 0.8),
+        inputSize: 32,
+      );
+
+      expect(floats.length, 3 * 32 * 32);
+      expect(floats[0], closeTo((1.0 - 0.485) / 0.229, 0.02));
+      expect(floats[32 * 32], closeTo((1.0 - 0.456) / 0.224, 0.02));
+      expect(floats[2 * 32 * 32], closeTo((1.0 - 0.406) / 0.225, 0.02));
+    });
+
+    test('refineDetectionWithFood101 refines spaghetti misclassified as pizza or bowl', () {
+      const spagNutrition = NutritionInfo(
+        id: 'spaghetti_bolognese',
+        nameVi: 'Mì Ý sốt bò bằm',
+        calories: 152,
+        protein: 7.2,
+        carbs: 19.5,
+        fat: 4.8,
+        unit: '100g',
+      );
+      const spagPred = Food101Prediction(
+        classId: 90,
+        label: 'spaghetti_bolognese',
+        confidence: 0.82,
+      );
+
+      const pizzaDet = DetectionResult(
+        normalizedBox: Rect.fromLTRB(0.1, 0.1, 0.9, 0.9),
+        classId: 53,
+        label: 'pizza',
+        confidence: 0.75,
+      );
+      final refinedPizza = refineDetectionWithFood101(
+        pizzaDet,
+        spagPred,
+        nutritionLookup: (l) => l == 'spaghetti_bolognese' ? spagNutrition : null,
+      );
+      expect(refinedPizza, isNotNull);
+      expect(refinedPizza!.label, 'spaghetti_bolognese');
+      expect(refinedPizza.displayName, 'Mì Ý sốt bò bằm');
+      expect(refinedPizza.normalizedBox, pizzaDet.normalizedBox);
+
+      const appleDet = DetectionResult(
+        normalizedBox: Rect.fromLTRB(0.2, 0.2, 0.5, 0.5),
+        classId: 47,
+        label: 'apple',
+        confidence: 0.85,
+      );
+      final keptApple = refineDetectionWithFood101(appleDet, spagPred);
+      expect(keptApple?.label, 'apple');
+
+      const bowlDet = DetectionResult(
+        normalizedBox: Rect.fromLTRB(0.1, 0.2, 0.8, 0.8),
+        classId: 45,
+        label: 'bowl',
+        confidence: 0.70,
+      );
+      final droppedBowl = refineDetectionWithFood101(
+        bowlDet,
+        const Food101Prediction(classId: 75, label: 'pho', confidence: 0.20),
+      );
+      expect(droppedBowl, isNull);
+    });
+  });
+
+  group('Single-pass YUV camera bundle & ZSL JPEG encoding', () {
+    test('preprocessYuvCameraBundle produces NCHW floats and RGB preview across rotations', () {
+      const w = 12;
+      const h = 8;
+      final y = Uint8List.fromList(List<int>.filled(w * h, 190));
+      final u = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+      final v = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+
+      for (final angle in [0, 90, 180, 270]) {
+        final bundle = preprocessYuvCameraBundle(
+          YuvFrameParams(
+            width: w,
+            height: h,
+            yRowStride: w,
+            uvRowStride: w ~/ 2,
+            uvPixelStride: 1,
+            sensorOrientation: angle,
+            isFrontCamera: false,
+            y: y,
+            u: u,
+            v: v,
+            inputSize: 32,
+          ),
+          previewSize: 16,
+        );
+        expect(bundle.floats.length, 3 * 32 * 32);
+        expect(bundle.previewRgb.length, 16 * 16 * 3);
+        expect(bundle.floats.every((val) => val >= 0.0 && val <= 1.0), isTrue);
+        expect(bundle.floats.first, closeTo(190 / 255.0, 0.03));
+        expect(bundle.previewRgb.first, inInclusiveRange(182, 198));
+        final expectedRatio = (angle == 90 || angle == 270) ? h / w : w / h;
+        expect(bundle.aspectRatio, closeTo(expectedRatio, 1e-6));
+      }
+    });
+
+    test('preprocessCropFromRgbBytes produces ImageNet-normalized NCHW floats', () {
+      final rgb = Uint8List.fromList(List<int>.filled(20 * 20 * 3, 255));
+      final floats = preprocessCropFromRgbBytes(
+        rgb,
+        20,
+        20,
+        const Rect.fromLTRB(0.1, 0.1, 0.9, 0.9),
+        inputSize: 16,
+      );
+      expect(floats.length, 3 * 16 * 16);
+      expect(floats[0], closeTo((1.0 - 0.485) / 0.229, 0.02));
+      expect(floats[16 * 16], closeTo((1.0 - 0.456) / 0.224, 0.02));
+      expect(floats[2 * 16 * 16], closeTo((1.0 - 0.406) / 0.225, 0.02));
+    });
+
+    test('encodeYuvToJpegBytes encodes valid JPEG with rotated aspectRatio', () {
+      const w = 16;
+      const h = 12;
+      final y = Uint8List.fromList(List<int>.filled(w * h, 140));
+      final u = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+      final v = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+
+      final captured = encodeYuvToJpegBytes(
+        YuvFrameParams(
+          width: w,
+          height: h,
+          yRowStride: w,
+          uvRowStride: w ~/ 2,
+          uvPixelStride: 1,
+          sensorOrientation: 90,
+          isFrontCamera: false,
+          y: y,
+          u: u,
+          v: v,
+        ),
+      );
+      final decoded = img.decodeJpg(captured.jpegBytes);
+      expect(decoded, isNotNull);
+      expect(decoded!.width, h);
+      expect(decoded.height, w);
+      expect(captured.aspectRatio, closeTo(h / w, 1e-6));
+    });
+  });
 }

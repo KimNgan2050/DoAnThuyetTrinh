@@ -48,4 +48,5 @@ app.*.map.json
 .widget_preview/
 
 assets/models/food_rtdetr.onnx
+assets/models/food101_classifier.onnx
 *.onnx

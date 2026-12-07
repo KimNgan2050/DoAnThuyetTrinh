@@ -1,17 +1,19 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/food_detection.dart';
+import '../../services/detection_stabilizer.dart';
 import '../../services/diary_database.dart';
 import '../../services/rtdetr_detector_service.dart';
+import '../../services/rtdetr_postprocessor.dart';
 import '../theme/app_theme.dart';
 import '../widgets/bounding_box_painter.dart';
 import '../widgets/save_meal_sheet.dart';
 
-/// Màn hình quét thực phẩm thời gian thực và chụp phân tích bằng RT-DETR.
+/// Màn hình quét thực phẩm thời gian thực và chụp tức thời (Zero-Shutter-Lag) bằng RT-DETR.
 class CameraScanScreen extends StatefulWidget {
   final RtdetrDetectorService detector;
   final VoidCallback onDiaryUpdated;
@@ -29,33 +31,51 @@ class CameraScanScreen extends StatefulWidget {
 }
 
 class _CameraScanScreenState extends State<CameraScanScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  final DetectionStabilizer _stabilizer = DetectionStabilizer();
+  late final AnimationController _scanAnim;
+
   List<CameraDescription> _cameras = const [];
   int _cameraIndex = 0;
+  int _initSequence = 0;
   CameraController? _controller;
   List<DetectionResult> _detections = [];
   Uint8List? _frozenImageBytes;
   double? _frozenAspectRatio;
   bool _isProcessing = false;
   bool _isStreaming = false;
-  bool _scanEnabled = false;
+  bool _scanEnabled = true;
+  bool _captureRequested = false;
+  bool _analyzingCapture = false;
+  bool _shutterFlash = false;
   bool _flashOn = false;
   bool _showThresholdBar = false;
   int _lastInferenceMs = 0;
   String? _cameraError;
+  Offset? _focusPoint;
+  Timer? _focusTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _scanAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    )..repeat(reverse: true);
+    widget.detector.classifierReady.addListener(_onClassifierReady);
     _initCamera();
+  }
+
+  void _onClassifierReady() {
+    if (mounted) setState(() {});
   }
 
   @override
   void didUpdateWidget(covariant CameraScanScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.isActive && !widget.isActive && _scanEnabled) {
-      setState(() => _scanEnabled = false);
+    if (oldWidget.isActive && !widget.isActive) {
+      _stabilizer.reset();
     }
   }
 
@@ -66,7 +86,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
-      _scanEnabled = false;
+      _stabilizer.reset();
       _stopAndDisposeController();
     } else if (state == AppLifecycleState.resumed && mounted) {
       _initCamera(preferredIndex: _cameraIndex);
@@ -87,16 +107,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   }
 
   Future<void> _initCamera({int preferredIndex = 0}) async {
+    final seq = ++_initSequence;
     try {
       if (_cameras.isEmpty) {
         _cameras = await availableCameras();
       }
+      if (seq != _initSequence || !mounted) return;
+
       if (_cameras.isEmpty) {
-        if (mounted) {
-          setState(
-            () => _cameraError = 'Không tìm thấy camera trên thiết bị.',
-          );
-        }
+        setState(
+          () => _cameraError = 'Không tìm thấy camera trên thiết bị.',
+        );
         return;
       }
 
@@ -110,6 +131,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       _cameraIndex = targetIdx;
 
       await _stopAndDisposeController();
+      if (seq != _initSequence || !mounted) return;
 
       final controller = CameraController(
         _cameras[targetIdx],
@@ -118,10 +140,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         imageFormatGroup: ImageFormatGroup.yuv420,
       );
       await controller.initialize();
-      if (!mounted) {
+      if (seq != _initSequence || !mounted) {
         await controller.dispose();
         return;
       }
+
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {}
+      try {
+        await controller.setExposureMode(ExposureMode.auto);
+      } catch (_) {}
 
       setState(() {
         _controller = controller;
@@ -130,7 +159,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       });
       await _startStream();
     } catch (e) {
-      if (mounted) {
+      if (seq == _initSequence && mounted) {
         setState(() => _cameraError = 'Lỗi khởi tạo camera: $e');
       }
     }
@@ -147,13 +176,19 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
     _isStreaming = true;
     await controller.startImageStream((image) async {
-      if (!widget.isActive ||
-          !_scanEnabled ||
-          _frozenImageBytes != null ||
-          _isProcessing ||
-          !mounted) {
+      if (!mounted || _frozenImageBytes != null) return;
+
+      if (_captureRequested && image.planes.length >= 3) {
+        _captureRequested = false;
+        _isProcessing = true;
+        unawaited(_handleZslCapture(controller, image));
         return;
       }
+
+      if (!widget.isActive || !_scanEnabled || _isProcessing) {
+        return;
+      }
+
       _isProcessing = true;
       try {
         final isFront =
@@ -163,71 +198,158 @@ class _CameraScanScreenState extends State<CameraScanScreen>
           sensorOrientation: controller.description.sensorOrientation,
           isFrontCamera: isFront,
         );
-        if (mounted && _scanEnabled && _frozenImageBytes == null) {
+        if (mounted &&
+            _scanEnabled &&
+            _frozenImageBytes == null &&
+            !_analyzingCapture) {
+          final stabilized = _stabilizer.update(result.detections);
           setState(() {
-            _detections = result.detections;
+            _detections = stabilized;
             _lastInferenceMs = result.inferenceMs;
           });
         }
-        await Future<void>.delayed(const Duration(milliseconds: 350));
+        await Future<void>.delayed(const Duration(milliseconds: 40));
       } finally {
         _isProcessing = false;
       }
     });
   }
 
-  Future<void> _captureAndDetect() async {
+  Future<void> _handleZslCapture(
+    CameraController controller,
+    CameraImage image,
+  ) async {
+    try {
+      final isFront =
+          controller.description.lensDirection == CameraLensDirection.front;
+      final params = YuvFrameParams(
+        width: image.width,
+        height: image.height,
+        yRowStride: image.planes[0].bytesPerRow,
+        uvRowStride: image.planes[1].bytesPerRow,
+        uvPixelStride: image.planes[1].bytesPerPixel ?? 1,
+        sensorOrientation: controller.description.sensorOrientation,
+        isFrontCamera: isFront,
+        y: Uint8List.fromList(image.planes[0].bytes),
+        u: Uint8List.fromList(image.planes[1].bytes),
+        v: Uint8List.fromList(image.planes[2].bytes),
+        inputSize: RtdetrDetectorService.inputSize,
+      );
+
+      final result = await widget.detector.captureAndDetectFromYuv(params);
+      if (!mounted || result == null) return;
+      _stabilizer.reset();
+      setState(() {
+        _frozenImageBytes = result.frame.jpegBytes;
+        _frozenAspectRatio = result.frame.aspectRatio;
+        _detections = result.output.detections;
+        _lastInferenceMs = result.output.inferenceMs;
+        _analyzingCapture = false;
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _analyzingCapture = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Không thể phân tích ảnh chụp: $e')),
+        );
+      }
+    } finally {
+      _isProcessing = false;
+    }
+  }
+
+  Future<void> _onShutterPressed() async {
     final controller = _controller;
     if (controller == null ||
         !controller.value.isInitialized ||
         !widget.detector.isModelLoaded ||
-        _isProcessing) {
+        _analyzingCapture) {
       return;
     }
 
+    HapticFeedback.mediumImpact();
     setState(() {
+      _shutterFlash = true;
+      _analyzingCapture = true;
       _scanEnabled = false;
-      _isProcessing = true;
+    });
+    Future.delayed(const Duration(milliseconds: 120), () {
+      if (mounted) setState(() => _shutterFlash = false);
     });
 
+    if (_isStreaming) {
+      _captureRequested = true;
+      return;
+    }
+
+    await _fallbackTakePicture(controller);
+  }
+
+  Future<void> _fallbackTakePicture(CameraController controller) async {
     try {
-      if (_isStreaming) {
-        _isStreaming = false;
-        await controller.stopImageStream();
-      }
       final file = await controller.takePicture();
       final bytes = await file.readAsBytes();
       final output = await widget.detector.detectFromImageBytes(bytes);
       if (mounted) {
+        _stabilizer.reset();
         setState(() {
           _frozenImageBytes = bytes;
           _frozenAspectRatio = output.imageAspectRatio;
           _detections = output.detections;
           _lastInferenceMs = output.inferenceMs;
+          _analyzingCapture = false;
         });
       }
     } catch (e) {
       if (mounted) {
+        setState(() => _analyzingCapture = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Không thể chụp ảnh: $e')),
         );
-      }
-      await _startStream();
-    } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
       }
     }
   }
 
   Future<void> _resumeLiveCamera() async {
+    _stabilizer.reset();
     setState(() {
       _frozenImageBytes = null;
       _frozenAspectRatio = null;
       _detections = [];
+      _analyzingCapture = false;
+      _captureRequested = false;
       _scanEnabled = true;
     });
     await _startStream();
+  }
+
+  Future<void> _onTapToFocus(
+    TapDownDetails details,
+    BoxConstraints constraints,
+  ) async {
+    final controller = _controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _frozenImageBytes != null) {
+      return;
+    }
+    final w = constraints.maxWidth;
+    final h = constraints.maxHeight;
+    if (w <= 0 || h <= 0) return;
+
+    final nx = (details.localPosition.dx / w).clamp(0.0, 1.0);
+    final ny = (details.localPosition.dy / h).clamp(0.0, 1.0);
+
+    setState(() => _focusPoint = details.localPosition);
+    _focusTimer?.cancel();
+    _focusTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _focusPoint = null);
+    });
+
+    try {
+      await controller.setFocusPoint(Offset(nx, ny));
+      await controller.setExposurePoint(Offset(nx, ny));
+    } catch (_) {}
   }
 
   Future<void> _toggleFlash() async {
@@ -251,8 +373,9 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   Future<void> _switchCamera() async {
     if (_cameras.length < 2) return;
     final nextIdx = (_cameraIndex + 1) % _cameras.length;
+    _stabilizer.reset();
     setState(() {
-      _scanEnabled = false;
+      _scanEnabled = true;
       _frozenImageBytes = null;
       _detections = [];
     });
@@ -281,6 +404,9 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
   @override
   void dispose() {
+    widget.detector.classifierReady.removeListener(_onClassifierReady);
+    _focusTimer?.cancel();
+    _scanAnim.dispose();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_stopAndDisposeController());
     super.dispose();
@@ -351,17 +477,43 @@ class _CameraScanScreenState extends State<CameraScanScreen>
           Center(
             child: AspectRatio(
               aspectRatio: displayRatio,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (_frozenImageBytes != null)
-                    Image.memory(_frozenImageBytes!, fit: BoxFit.fill)
-                  else
-                    CameraPreview(controller),
-                  CustomPaint(
-                    painter: BoundingBoxPainter(detections: _detections),
-                  ),
-                ],
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: (d) => _onTapToFocus(d, constraints),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (_frozenImageBytes != null)
+                          Image.memory(_frozenImageBytes!, fit: BoxFit.fill)
+                        else
+                          CameraPreview(controller),
+                        CustomPaint(
+                          painter: BoundingBoxPainter(detections: _detections),
+                        ),
+                        if (_focusPoint != null)
+                          Positioned(
+                            left: _focusPoint!.dx - 24,
+                            top: _focusPoint!.dy - 24,
+                            child: IgnorePointer(
+                              child: Container(
+                                width: 48,
+                                height: 48,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: AppColors.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                },
               ),
             ),
           ),
@@ -371,9 +523,57 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                 child: FractionallySizedBox(
                   widthFactor: 0.78,
                   heightFactor: 0.48,
-                  child: CustomPaint(
-                    painter: _ScanFramePainter(active: _scanEnabled),
+                  child: AnimatedBuilder(
+                    animation: _scanAnim,
+                    builder: (context, _) {
+                      return CustomPaint(
+                        painter: _ScanFramePainter(
+                          active: _scanEnabled,
+                          locked: _detections.isNotEmpty,
+                          beamProgress: _scanAnim.value,
+                        ),
+                      );
+                    },
                   ),
+                ),
+              ),
+            ),
+          if (_shutterFlash)
+            IgnorePointer(
+              child: ColoredBox(color: Colors.white.withValues(alpha: 0.55)),
+            ),
+          if (_analyzingCapture)
+            Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: AppColors.surface.withValues(alpha: 0.9),
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(color: AppColors.surfaceElevated),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: AppColors.primary,
+                      ),
+                    ),
+                    SizedBox(width: 10),
+                    Text(
+                      'Đang phân tích món ăn...',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -535,14 +735,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                           onTap: () {
                             setState(() {
                               _scanEnabled = !_scanEnabled;
-                              if (!_scanEnabled) _detections = [];
+                              if (!_scanEnabled) {
+                                _stabilizer.reset();
+                                _detections = [];
+                              }
                             });
                           },
                         ),
                         const SizedBox(width: 20),
                         _ShutterButton(
-                          busy: _isProcessing,
-                          onTap: _captureAndDetect,
+                          busy: _analyzingCapture,
+                          onTap: _onShutterPressed,
                         ),
                       ],
                     ),
@@ -641,12 +844,20 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
 class _ScanFramePainter extends CustomPainter {
   final bool active;
+  final bool locked;
+  final double beamProgress;
 
-  const _ScanFramePainter({required this.active});
+  const _ScanFramePainter({
+    required this.active,
+    required this.locked,
+    required this.beamProgress,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final color = active ? AppColors.primary : Colors.white.withValues(alpha: 0.85);
+    final color = locked
+        ? AppColors.mint
+        : (active ? AppColors.primary : Colors.white.withValues(alpha: 0.85));
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
@@ -659,33 +870,45 @@ class _ScanFramePainter extends CustomPainter {
     final h = size.height;
 
     final path = Path()
-      // Top-left
       ..moveTo(0, cornerLen)
       ..lineTo(0, r)
       ..quadraticBezierTo(0, 0, r, 0)
       ..lineTo(cornerLen, 0)
-      // Top-right
       ..moveTo(w - cornerLen, 0)
       ..lineTo(w - r, 0)
       ..quadraticBezierTo(w, 0, w, r)
       ..lineTo(w, cornerLen)
-      // Bottom-right
       ..moveTo(w, h - cornerLen)
       ..lineTo(w, h - r)
       ..quadraticBezierTo(w, h, w - r, h)
       ..lineTo(w - cornerLen, h)
-      // Bottom-left
       ..moveTo(cornerLen, h)
       ..lineTo(r, h)
       ..quadraticBezierTo(0, h, 0, h - r)
       ..lineTo(0, h - cornerLen);
 
     canvas.drawPath(path, paint);
+
+    if (active && !locked) {
+      final y = 16.0 + (h - 32.0) * beamProgress;
+      final beamPaint = Paint()
+        ..shader = LinearGradient(
+          colors: [
+            AppColors.primary.withValues(alpha: 0.0),
+            AppColors.primary.withValues(alpha: 0.75),
+            AppColors.primary.withValues(alpha: 0.0),
+          ],
+        ).createShader(Rect.fromLTWH(14, y - 1, w - 28, 2))
+        ..strokeWidth = 2.0;
+      canvas.drawLine(Offset(14, y), Offset(w - 14, y), beamPaint);
+    }
   }
 
   @override
   bool shouldRepaint(covariant _ScanFramePainter oldDelegate) {
-    return oldDelegate.active != active;
+    return oldDelegate.active != active ||
+        oldDelegate.locked != locked ||
+        oldDelegate.beamProgress != beamProgress;
   }
 }
 
