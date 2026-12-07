@@ -5,9 +5,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/food_detection.dart';
 import '../../services/diary_database.dart';
+import '../../services/health_advisor.dart';
 import '../../services/rtdetr_detector_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/bounding_box_painter.dart';
+import '../widgets/health_advice_card.dart';
 import '../widgets/save_meal_sheet.dart';
 
 /// Màn hình chọn ảnh từ thư viện hoặc chụp ảnh tĩnh để nhận diện thực phẩm.
@@ -107,6 +109,7 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
       0,
       (s, d) => s + (d.nutrition?.fat ?? 0),
     );
+    final mealAdvice = HealthAdvisor.evaluateMeal(_detections);
 
     return SafeArea(
       bottom: false,
@@ -328,6 +331,10 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
                 ),
               ],
             ),
+            if (mealAdvice != null) ...[
+              const SizedBox(height: 12),
+              HealthAdviceCard(advice: mealAdvice),
+            ],
             const SizedBox(height: 16),
             Text(
               'Món ăn phát hiện',
@@ -339,6 +346,7 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
             const SizedBox(height: 8),
             ..._detections.map((det) {
               final n = det.nutrition;
+              final advice = n != null ? HealthAdvisor.evaluateSingle(n) : null;
               return Container(
                 margin: const EdgeInsets.only(bottom: 10),
                 padding: const EdgeInsets.symmetric(
@@ -356,19 +364,19 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              Flexible(
-                                child: Text(
-                                  det.displayName,
-                                  style: const TextStyle(
-                                    color: AppColors.textPrimary,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 15,
-                                  ),
+                              Text(
+                                det.displayName,
+                                style: const TextStyle(
+                                  color: AppColors.textPrimary,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
                                 ),
                               ),
-                              const SizedBox(width: 8),
                               Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 8,
@@ -387,6 +395,11 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
                                   ),
                                 ),
                               ),
+                              if (advice != null)
+                                HealthTierBadge(
+                                  advice: advice,
+                                  compact: true,
+                                ),
                             ],
                           ),
                           const SizedBox(height: 4),
@@ -399,6 +412,27 @@ class _GalleryDetectScreenState extends State<GalleryDetectScreen> {
                               fontSize: 12,
                             ),
                           ),
+                          if (advice != null) ...[
+                            const SizedBox(height: 4),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.directions_walk_rounded,
+                                  size: 13,
+                                  color: AppColors.lavender,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '~${advice.briskWalkMinutes} phút đi bộ nhanh',
+                                  style: const TextStyle(
+                                    color: AppColors.lavender,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
                     ),

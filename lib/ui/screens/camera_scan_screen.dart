@@ -6,9 +6,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/food_detection.dart';
 import '../../services/diary_database.dart';
+import '../../services/health_advisor.dart';
 import '../../services/rtdetr_detector_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/bounding_box_painter.dart';
+import '../widgets/health_advice_card.dart';
 import '../widgets/save_meal_sheet.dart';
 
 /// Màn hình quét thực phẩm thời gian thực và chụp phân tích bằng RT-DETR.
@@ -516,7 +518,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
           ),
           if (widget.detector.isModelLoaded)
             Positioned(
-              bottom: _detections.isNotEmpty ? 116 : 20,
+              bottom: _detections.isNotEmpty ? 128 : 20,
               left: 16,
               right: 16,
               child: _frozenImageBytes != null
@@ -573,13 +575,16 @@ class _CameraScanScreenState extends State<CameraScanScreen>
               left: 12,
               right: 12,
               child: SizedBox(
-                height: 86,
+                height: 98,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: _detections.length,
                   separatorBuilder: (_, _) => const SizedBox(width: 10),
                   itemBuilder: (context, index) {
                     final det = _detections[index];
+                    final advice = det.nutrition != null
+                        ? HealthAdvisor.evaluateSingle(det.nutrition!)
+                        : null;
                     return Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
@@ -614,6 +619,27 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
+                              if (advice != null) ...[
+                                const SizedBox(height: 4),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    HealthTierBadge(
+                                      advice: advice,
+                                      compact: true,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      '~${advice.briskWalkMinutes}p đi bộ',
+                                      style: const TextStyle(
+                                        color: AppColors.textSecondary,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ],
                           ),
                           const SizedBox(width: 10),

@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/food_detection.dart';
+import '../../services/health_advisor.dart';
 import '../theme/app_theme.dart';
+import 'health_advice_card.dart';
 
 /// Bottom sheet chọn bữa ăn và khẩu phần trước khi lưu món vào nhật ký.
 class SaveMealSheet extends StatefulWidget {
@@ -57,7 +59,7 @@ class _SaveMealSheetState extends State<SaveMealSheet> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       child: SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             20,
             12,
@@ -111,7 +113,7 @@ class _SaveMealSheetState extends State<SaveMealSheet> {
                 ],
               ),
               const SizedBox(height: 12),
-              if (n != null)
+              if (n != null) ...[
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -137,8 +139,13 @@ class _SaveMealSheetState extends State<SaveMealSheet> {
                       textColor: Colors.white,
                     ),
                   ],
-                )
-              else
+                ),
+                const SizedBox(height: 12),
+                HealthAdviceCard(
+                  advice: HealthAdvisor.evaluateSingle(n, servings: _servings),
+                  title: 'Đánh giá khẩu phần ${_servings.toStringAsFixed(1)}x',
+                ),
+              ] else
                 const Text(
                   'Chưa có dữ liệu dinh dưỡng chi tiết',
                   style: TextStyle(color: AppColors.textSecondary),
