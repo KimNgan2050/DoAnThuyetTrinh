@@ -44,7 +44,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   List<DetectionResult> _detections = [];
   Uint8List? _frozenImageBytes;
   double? _frozenAspectRatio;
-  bool _isProcessing = false;
+  YuvCameraBundle? _frozenBundle;
+  bool _isLiveProcessing = false;
   bool _isStreaming = false;
   bool _scanEnabled = true;
   bool _captureRequested = false;
@@ -56,6 +57,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   String? _cameraError;
   Offset? _focusPoint;
   Timer? _focusTimer;
+  Timer? _captureTimeoutTimer;
 
   @override
   void initState() {
@@ -64,7 +66,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     _scanAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
-    )..repeat(reverse: true);
+    );
+    _syncScanAnimation();
     widget.detector.classifierReady.addListener(_onClassifierReady);
     _initCamera();
   }
@@ -73,26 +76,62 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     if (mounted) setState(() {});
   }
 
+  void _syncScanAnimation() {
+    final shouldAnimate = widget.isActive &&
+        _scanEnabled &&
+        _cameraError == null &&
+        _controller != null &&
+        _frozenImageBytes == null &&
+        _detections.isEmpty;
+    if (shouldAnimate) {
+      if (!_scanAnim.isAnimating) {
+        _scanAnim.repeat(reverse: true);
+      }
+    } else if (_scanAnim.isAnimating) {
+      _scanAnim.stop();
+    }
+  }
+
   @override
   void didUpdateWidget(covariant CameraScanScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isActive && !widget.isActive) {
       _stabilizer.reset();
+      _syncScanAnimation();
+      unawaited(_stopStream());
+    } else if (!oldWidget.isActive && widget.isActive) {
+      _syncScanAnimation();
+      if (_controller == null) {
+        unawaited(_initCamera(preferredIndex: _cameraIndex));
+      } else if (_frozenImageBytes == null) {
+        unawaited(_startStream());
+      }
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
-
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
+      _focusTimer?.cancel();
+      _captureTimeoutTimer?.cancel();
       _stabilizer.reset();
-      _stopAndDisposeController();
+      if (_scanAnim.isAnimating) _scanAnim.stop();
+      unawaited(_stopAndDisposeController());
     } else if (state == AppLifecycleState.resumed && mounted) {
-      _initCamera(preferredIndex: _cameraIndex);
+      if (_controller == null && widget.isActive) {
+        unawaited(_initCamera(preferredIndex: _cameraIndex));
+      }
     }
+  }
+
+  Future<void> _stopStream() async {
+    final controller = _controller;
+    if (controller == null || !_isStreaming) return;
+    _isStreaming = false;
+    try {
+      await controller.stopImageStream();
+    } catch (_) {}
   }
 
   Future<void> _stopAndDisposeController() async {
@@ -159,10 +198,12 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         _cameraError = null;
         _flashOn = false;
       });
+      _syncScanAnimation();
       await _startStream();
     } catch (e) {
       if (seq == _initSequence && mounted) {
         setState(() => _cameraError = 'Lỗi khởi tạo camera: $e');
+        _syncScanAnimation();
       }
     }
   }
@@ -172,7 +213,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     if (controller == null ||
         _isStreaming ||
         !widget.detector.isModelLoaded ||
-        !controller.value.isInitialized) {
+        !controller.value.isInitialized ||
+        _frozenImageBytes != null) {
       return;
     }
 
@@ -180,18 +222,40 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     await controller.startImageStream((image) async {
       if (!mounted || _frozenImageBytes != null) return;
 
-      if (_captureRequested && image.planes.length >= 3) {
+      if (_captureRequested) {
         _captureRequested = false;
-        _isProcessing = true;
-        unawaited(_handleZslCapture(controller, image));
+        _captureTimeoutTimer?.cancel();
+        if (image.planes.length >= 3) {
+          final isFront =
+              controller.description.lensDirection == CameraLensDirection.front;
+          final params = YuvFrameParams(
+            width: image.width,
+            height: image.height,
+            yRowStride: image.planes[0].bytesPerRow,
+            uvRowStride: image.planes[1].bytesPerRow,
+            uvPixelStride: image.planes[1].bytesPerPixel ?? 1,
+            sensorOrientation: controller.description.sensorOrientation,
+            isFrontCamera: isFront,
+            y: Uint8List.fromList(image.planes[0].bytes),
+            u: Uint8List.fromList(image.planes[1].bytes),
+            v: Uint8List.fromList(image.planes[2].bytes),
+            inputSize: RtdetrDetectorService.inputSize,
+          );
+          unawaited(_handleZslCapture(params));
+        } else {
+          unawaited(_fallbackTakePicture(controller));
+        }
         return;
       }
 
-      if (!widget.isActive || !_scanEnabled || _isProcessing) {
+      if (!widget.isActive ||
+          !_scanEnabled ||
+          _analyzingCapture ||
+          _isLiveProcessing) {
         return;
       }
 
-      _isProcessing = true;
+      _isLiveProcessing = true;
       try {
         final isFront =
             controller.description.lensDirection == CameraLensDirection.front;
@@ -209,54 +273,44 @@ class _CameraScanScreenState extends State<CameraScanScreen>
             _detections = stabilized;
             _lastInferenceMs = result.inferenceMs;
           });
+          _syncScanAnimation();
         }
         await Future<void>.delayed(const Duration(milliseconds: 40));
       } finally {
-        _isProcessing = false;
+        _isLiveProcessing = false;
       }
     });
   }
 
-  Future<void> _handleZslCapture(
-    CameraController controller,
-    CameraImage image,
-  ) async {
+  Future<void> _handleZslCapture(YuvFrameParams params) async {
     try {
-      final isFront =
-          controller.description.lensDirection == CameraLensDirection.front;
-      final params = YuvFrameParams(
-        width: image.width,
-        height: image.height,
-        yRowStride: image.planes[0].bytesPerRow,
-        uvRowStride: image.planes[1].bytesPerRow,
-        uvPixelStride: image.planes[1].bytesPerPixel ?? 1,
-        sensorOrientation: controller.description.sensorOrientation,
-        isFrontCamera: isFront,
-        y: Uint8List.fromList(image.planes[0].bytes),
-        u: Uint8List.fromList(image.planes[1].bytes),
-        v: Uint8List.fromList(image.planes[2].bytes),
-        inputSize: RtdetrDetectorService.inputSize,
-      );
-
-      final result = await widget.detector.captureAndDetectFromYuv(params);
-      if (!mounted || result == null) return;
+      final prepared = await widget.detector.prepareZslCapture(params);
+      if (!mounted) return;
       _stabilizer.reset();
       setState(() {
-        _frozenImageBytes = result.frame.jpegBytes;
-        _frozenAspectRatio = result.frame.aspectRatio;
-        _detections = result.output.detections;
-        _lastInferenceMs = result.output.inferenceMs;
+        _frozenImageBytes = prepared.frame.jpegBytes;
+        _frozenAspectRatio = prepared.frame.aspectRatio;
+        _frozenBundle = prepared.bundle;
+      });
+      _syncScanAnimation();
+
+      final output =
+          await widget.detector.detectPreparedZslBundle(prepared.bundle);
+      if (!mounted) return;
+      setState(() {
+        _detections = output.detections;
+        _lastInferenceMs = output.inferenceMs;
         _analyzingCapture = false;
       });
+      _syncScanAnimation();
     } catch (e) {
       if (mounted) {
         setState(() => _analyzingCapture = false);
+        _syncScanAnimation();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Không thể phân tích ảnh chụp: $e')),
         );
       }
-    } finally {
-      _isProcessing = false;
     }
   }
 
@@ -275,12 +329,25 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       _analyzingCapture = true;
       _scanEnabled = false;
     });
+    _syncScanAnimation();
     Future.delayed(const Duration(milliseconds: 120), () {
       if (mounted) setState(() => _shutterFlash = false);
     });
 
     if (_isStreaming) {
       _captureRequested = true;
+      _captureTimeoutTimer?.cancel();
+      _captureTimeoutTimer = Timer(const Duration(seconds: 4), () {
+        if (!mounted || !_captureRequested) return;
+        _captureRequested = false;
+        final ctrl = _controller;
+        if (ctrl != null && ctrl.value.isInitialized) {
+          unawaited(_fallbackTakePicture(ctrl));
+        } else {
+          setState(() => _analyzingCapture = false);
+          _syncScanAnimation();
+        }
+      });
       return;
     }
 
@@ -289,6 +356,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
   Future<void> _fallbackTakePicture(CameraController controller) async {
     try {
+      await _stopStream();
       final file = await controller.takePicture();
       final bytes = await file.readAsBytes();
       final output = await widget.detector.detectFromImageBytes(bytes);
@@ -297,14 +365,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         setState(() {
           _frozenImageBytes = bytes;
           _frozenAspectRatio = output.imageAspectRatio;
+          _frozenBundle = null;
           _detections = output.detections;
           _lastInferenceMs = output.inferenceMs;
           _analyzingCapture = false;
         });
+        _syncScanAnimation();
       }
     } catch (e) {
       if (mounted) {
         setState(() => _analyzingCapture = false);
+        _syncScanAnimation();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Không thể chụp ảnh: $e')),
         );
@@ -313,15 +384,18 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   }
 
   Future<void> _resumeLiveCamera() async {
+    _captureTimeoutTimer?.cancel();
     _stabilizer.reset();
     setState(() {
       _frozenImageBytes = null;
       _frozenAspectRatio = null;
+      _frozenBundle = null;
       _detections = [];
       _analyzingCapture = false;
       _captureRequested = false;
       _scanEnabled = true;
     });
+    _syncScanAnimation();
     await _startStream();
   }
 
@@ -408,6 +482,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   void dispose() {
     widget.detector.classifierReady.removeListener(_onClassifierReady);
     _focusTimer?.cancel();
+    _captureTimeoutTimer?.cancel();
     _scanAnim.dispose();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_stopAndDisposeController());
@@ -701,9 +776,26 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                                 max: 0.85,
                                 divisions: 12,
                                 onChanged: (v) {
+                                  widget.detector.clearLiveCache();
+                                  _stabilizer.reset();
                                   setState(() {
                                     widget.detector.confidenceThreshold = v;
                                   });
+                                },
+                                onChangeEnd: (_) async {
+                                  final bundle = _frozenBundle;
+                                  if (bundle != null && !_analyzingCapture) {
+                                    setState(() => _analyzingCapture = true);
+                                    final out = await widget.detector
+                                        .detectPreparedZslBundle(bundle);
+                                    if (mounted) {
+                                      setState(() {
+                                        _detections = out.detections;
+                                        _lastInferenceMs = out.inferenceMs;
+                                        _analyzingCapture = false;
+                                      });
+                                    }
+                                  }
                                 },
                               ),
                             ),
@@ -718,7 +810,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
           ),
           if (widget.detector.isModelLoaded)
             Positioned(
-              bottom: _detections.isNotEmpty ? 128 : 20,
+              bottom: _detections.isNotEmpty ? 138 : 20,
               left: 16,
               right: 16,
               child: _frozenImageBytes != null
@@ -742,6 +834,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                                 _detections = [];
                               }
                             });
+                            _syncScanAnimation();
                           },
                         ),
                         const SizedBox(width: 20),
@@ -778,7 +871,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
               left: 12,
               right: 12,
               child: SizedBox(
-                height: 98,
+                height: 112,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: _detections.length,
@@ -806,6 +899,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                             children: [
                               Text(
                                 det.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.bold,

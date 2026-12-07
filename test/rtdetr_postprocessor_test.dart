@@ -376,5 +376,32 @@ void main() {
       expect(decoded.height, w);
       expect(captured.aspectRatio, closeTo(h / w, 1e-6));
     });
+
+    test('prepareZslCaptureTask returns both JPEG frame and YuvCameraBundle', () {
+      const w = 16;
+      const h = 12;
+      final y = Uint8List.fromList(List<int>.filled(w * h, 160));
+      final u = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+      final v = Uint8List.fromList(List<int>.filled((w ~/ 2) * (h ~/ 2), 128));
+
+      final prepared = prepareZslCaptureTask(
+        YuvFrameParams(
+          width: w,
+          height: h,
+          yRowStride: w,
+          uvRowStride: w ~/ 2,
+          uvPixelStride: 1,
+          sensorOrientation: 90,
+          isFrontCamera: false,
+          y: y,
+          u: u,
+          v: v,
+          inputSize: 32,
+        ),
+      );
+      expect(img.decodeJpg(prepared.frame.jpegBytes), isNotNull);
+      expect(prepared.bundle.floats.length, 3 * 32 * 32);
+      expect(prepared.bundle.previewRgb.length, 160 * 160 * 3);
+    });
   });
 }
