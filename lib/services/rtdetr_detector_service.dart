@@ -61,6 +61,7 @@ class RtdetrDetectorService {
   List<String> _labels = [];
   List<String> _food101Labels = [];
   final List<_CachedDish> _liveCache = [];
+  Future<void> _inferenceTail = Future<void>.value();
   bool _initialized = false;
   String? _loadError;
 
@@ -68,6 +69,20 @@ class RtdetrDetectorService {
   bool get isClassifierLoaded => _classifierSession != null;
   String? get loadError => _loadError;
   List<String> get labels => List.unmodifiable(_labels);
+
+  void clearLiveCache() => _liveCache.clear();
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _inferenceTail = _inferenceTail.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   String get modelFormatLabel {
     final session = _session;
@@ -186,44 +201,65 @@ class RtdetrDetectorService {
       return const DetectionOutput(detections: [], inferenceMs: 0);
     }
 
-    final stage1 = await _runRtdetrTensor(decoded.rtdetr.floats);
-    final refined = await _refineImageWithStage2(
-      stage1,
-      decoded.oriented,
-      allowCenterFallback: true,
-    );
+    return _serialized(() async {
+      final stage1 = await _runRtdetrTensor(decoded.rtdetr.floats);
+      final refined = await _refineImageWithStage2(
+        stage1,
+        decoded.oriented,
+        allowCenterFallback: true,
+      );
 
-    sw.stop();
-    return DetectionOutput(
-      detections: refined,
-      inferenceMs: sw.elapsedMilliseconds,
-      imageAspectRatio: decoded.rtdetr.aspectRatio,
-    );
+      sw.stop();
+      return DetectionOutput(
+        detections: refined,
+        inferenceMs: sw.elapsedMilliseconds,
+        imageAspectRatio: decoded.rtdetr.aspectRatio,
+      );
+    });
+  }
+
+  /// Bước 1 của ZSL: tạo nhanh JPEG & tensor YUV để đóng băng màn hình ngay lập tức.
+  Future<PreparedZslCapture> prepareZslCapture(YuvFrameParams params) {
+    return compute(prepareZslCaptureTask, params);
+  }
+
+  /// Bước 2 của ZSL: chạy suy luận đầy đủ 2 tầng (tuần tự hóa an toàn) trên gói đã chụp.
+  Future<DetectionOutput> detectPreparedZslBundle(
+    YuvCameraBundle bundle,
+  ) async {
+    if (_session == null) {
+      return DetectionOutput(
+        detections: const [],
+        inferenceMs: 0,
+        imageAspectRatio: bundle.aspectRatio,
+      );
+    }
+    return _serialized(() async {
+      final sw = Stopwatch()..start();
+      final stage1 = await _runRtdetrTensor(bundle.floats);
+      final detections = await _refineRgbBundleWithStage2(
+        stage1,
+        bundle,
+        maxBoxes: 4,
+        useCache: false,
+        allowCenterFallback: true,
+      );
+      sw.stop();
+      return DetectionOutput(
+        detections: detections,
+        inferenceMs: sw.elapsedMilliseconds,
+        imageAspectRatio: bundle.aspectRatio,
+      );
+    });
   }
 
   /// Chụp tức thời (Zero-Shutter-Lag) & phân tích đầy đủ trực tiếp từ khung YUV420.
   Future<({CapturedCameraFrame frame, DetectionOutput output})?>
       captureAndDetectFromYuv(YuvFrameParams params) async {
     if (_session == null) return null;
-    final sw = Stopwatch()..start();
-    final prepared = await compute(_captureYuvTask, params);
-    final stage1 = await _runRtdetrTensor(prepared.bundle.floats);
-    final detections = await _refineRgbBundleWithStage2(
-      stage1,
-      prepared.bundle,
-      maxBoxes: 4,
-      useCache: false,
-      allowCenterFallback: true,
-    );
-    sw.stop();
-    return (
-      frame: prepared.frame,
-      output: DetectionOutput(
-        detections: detections,
-        inferenceMs: sw.elapsedMilliseconds,
-        imageAspectRatio: prepared.frame.aspectRatio,
-      ),
-    );
+    final prepared = await prepareZslCapture(params);
+    final output = await detectPreparedZslBundle(prepared.bundle);
+    return (frame: prepared.frame, output: output);
   }
 
   /// Nhận diện từ khung hình Camera stream (YUV420 1-pass, NV21 hoặc BGRA8888).
@@ -252,20 +288,22 @@ class RtdetrDetectorService {
         inputSize: inputSize,
       );
       final bundle = await compute(preprocessYuvCameraBundle, params);
-      final stage1 = await _runRtdetrTensor(bundle.floats);
-      final finalDetections = await _refineRgbBundleWithStage2(
-        stage1,
-        bundle,
-        maxBoxes: 2,
-        useCache: true,
-        allowCenterFallback: false,
-      );
+      return _serialized(() async {
+        final stage1 = await _runRtdetrTensor(bundle.floats);
+        final finalDetections = await _refineRgbBundleWithStage2(
+          stage1,
+          bundle,
+          maxBoxes: 2,
+          useCache: true,
+          allowCenterFallback: false,
+        );
 
-      sw.stop();
-      return DetectionOutput(
-        detections: finalDetections,
-        inferenceMs: sw.elapsedMilliseconds,
-      );
+        sw.stop();
+        return DetectionOutput(
+          detections: finalDetections,
+          inferenceMs: sw.elapsedMilliseconds,
+        );
+      });
     }
 
     final Float32List inputFloats;
@@ -293,12 +331,14 @@ class RtdetrDetectorService {
       inputFloats = await compute(preprocessNv21ToNchw, params);
     }
 
-    final detections = await _runRtdetrTensor(inputFloats);
-    sw.stop();
-    return DetectionOutput(
-      detections: detections,
-      inferenceMs: sw.elapsedMilliseconds,
-    );
+    return _serialized(() async {
+      final detections = await _runRtdetrTensor(inputFloats);
+      sw.stop();
+      return DetectionOutput(
+        detections: detections,
+        inferenceMs: sw.elapsedMilliseconds,
+      );
+    });
   }
 
   Future<List<DetectionResult>> _runRtdetrTensor(
@@ -527,12 +567,4 @@ _DecodedAndEncoded? _decodeAndEncodeImageTask(Uint8List bytes) {
     inputSize: RtdetrDetectorService.inputSize,
   );
   return _DecodedAndEncoded(oriented, encoded);
-}
-
-({CapturedCameraFrame frame, YuvCameraBundle bundle}) _captureYuvTask(
-  YuvFrameParams params,
-) {
-  final frame = encodeYuvToJpegBytes(params);
-  final bundle = preprocessYuvCameraBundle(params);
-  return (frame: frame, bundle: bundle);
 }

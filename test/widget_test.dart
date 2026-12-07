@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:food_vision_app/main.dart';
 import 'package:food_vision_app/models/food_detection.dart';
 import 'package:food_vision_app/services/rtdetr_detector_service.dart';
+import 'package:food_vision_app/ui/screens/camera_scan_screen.dart';
 import 'package:food_vision_app/ui/screens/gallery_detect_screen.dart';
 import 'package:food_vision_app/ui/theme/app_theme.dart';
 import 'package:food_vision_app/ui/widgets/bounding_box_painter.dart';
@@ -147,5 +148,43 @@ void main() {
     expect(saved!.mealType, 'Bữa tối');
     expect(saved!.servings, 1.5);
     expect(saved!.calories, 300);
+  });
+
+  testWidgets('CameraScanScreen shows retry UI on unavailable camera and toggles isActive cleanly', (
+    WidgetTester tester,
+  ) async {
+    final detector = RtdetrDetectorService();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme,
+        home: Scaffold(
+          body: CameraScanScreen(
+            detector: detector,
+            isActive: false,
+            onDiaryUpdated: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+
+    expect(find.text('Thử lại'), findsOneWidget);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme,
+        home: Scaffold(
+          body: CameraScanScreen(
+            detector: detector,
+            isActive: true,
+            onDiaryUpdated: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Thử lại'), findsOneWidget);
   });
 }

@@ -37,6 +37,24 @@ class CapturedCameraFrame {
   });
 }
 
+/// Gói kết quả chuẩn bị chụp tức thời gồm JPEG hiển thị ngay và tensor phân tích.
+class PreparedZslCapture {
+  final CapturedCameraFrame frame;
+  final YuvCameraBundle bundle;
+
+  const PreparedZslCapture({
+    required this.frame,
+    required this.bundle,
+  });
+}
+
+/// Tạo đồng thời JPEG và gói tensor YUV để đóng băng khung hình trước khi chạy AI.
+PreparedZslCapture prepareZslCaptureTask(YuvFrameParams params) {
+  final frame = encodeYuvToJpegBytes(params);
+  final bundle = preprocessYuvCameraBundle(params);
+  return PreparedZslCapture(frame: frame, bundle: bundle);
+}
+
 /// ID lớp `bowl` trong COCO 80 lớp (dùng để định vị tô/đĩa đồ ăn cho tầng 2).
 const int cocoBowlClassId = 45;
 
