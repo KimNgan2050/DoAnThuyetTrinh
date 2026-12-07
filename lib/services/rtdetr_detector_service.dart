@@ -18,11 +18,13 @@ class DetectionOutput {
   final List<DetectionResult> detections;
   final int inferenceMs;
   final double? imageAspectRatio;
+  final String? debugInfo;
 
   const DetectionOutput({
     required this.detections,
     required this.inferenceMs,
     this.imageAspectRatio,
+    this.debugInfo,
   });
 }
 
